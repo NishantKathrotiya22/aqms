@@ -1,0 +1,439 @@
+// AS9100D Internal Audit Management System — data model.
+//
+// Database: PostgreSQL on Neon. Runtime uses the pooled DATABASE_URL
+// (src/lib/db.ts); Prisma CLI/migrations use DATABASE_URL_UNPOOLED (prisma.config.ts).
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────────── Enums ─────────────────────────────
+
+enum Role {
+  TOP_MANAGEMENT
+  ADMIN // Admin-AS9100QMS
+  MR // Management Representative
+  MR_TEAM
+  GROUP_DIRECTOR
+  DIVISION_HEAD
+  TEAM_HEAD
+  AUDITOR
+  AUDITEE
+}
+
+enum OrgUnitType {
+  GROUP
+  DIVISION
+  SECTION
+}
+
+enum AuditStatus {
+  DRAFT
+  SCHEDULED // schedule released to stakeholders
+  IN_PROGRESS
+  REPORTING
+  CLOSED
+  CANCELLED
+}
+
+enum MeetingType {
+  OPENING
+  CLOSING
+}
+
+enum ChecklistResponse {
+  PENDING
+  COMPLIANT
+  NON_COMPLIANT
+  OBSERVATION
+  NOT_APPLICABLE
+}
+
+enum ObservationCategory {
+  CONFORMANCE
+  NC_MAJOR
+  NC_MINOR
+  OFI // Opportunity for Improvement
+}
+
+enum ObservationStatus {
+  DRAFT
+  SUBMITTED // awaiting approval by competent authority
+  APPROVED
+  REJECTED
+  COMMUNICATED // formally sent to auditee
+}
+
+enum NcStatus {
+  OPEN // assigned to auditee, awaiting RCA + corrective action
+  CAPA_SUBMITTED // RCA + action plan awaiting approval
+  CAPA_REJECTED
+  IN_IMPLEMENTATION // plan approved, being implemented
+  PENDING_VERIFICATION // auditee reports implemented
+  CLOSED // verified effective
+}
+
+enum RcaMethod {
+  FIVE_WHY
+  FISHBONE
+}
+
+enum DeviationStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum FormatType {
+  CHECKLIST
+  NC
+  ION
+  AUDIT_REPORT
+}
+
+// ───────────────────────────── Organisation ─────────────────────────────
+
+model OrgUnit {
+  id        String      @id @default(cuid())
+  code      String      @unique
+  name      String
+  type      OrgUnitType
+  function  String? // functional description, drives clause assistance
+  auditable Boolean     @default(true)
+  parentId  String?
+  parent    OrgUnit?    @relation("OrgTree", fields: [parentId], references: [id])
+  children  OrgUnit[]   @relation("OrgTree")
+  headId    String?
+  head      User?       @relation("UnitHead", fields: [headId], references: [id])
+
+  members          User[]            @relation("UnitMembers")
+  applicableClauses OrgUnitClause[]
+  auditUnits       AuditUnit[]
+  deviations       Deviation[]
+  createdAt        DateTime          @default(now())
+}
+
+model User {
+  id           String   @id @default(cuid())
+  staffNo      String   @unique
+  name         String
+  email        String   @unique
+  passwordHash String
+  role         Role
+  designation  String?
+  phone        String?
+  active       Boolean  @default(true)
+  orgUnitId    String?
+  orgUnit      OrgUnit? @relation("UnitMembers", fields: [orgUnitId], references: [id])
+
+  // Auditor register (B.vii)
+  auditorCertNo     String?
+  auditorTrainedOn  DateTime?
+  auditorValidUntil DateTime?
+  auditorQualifiedClauses String? // free text, e.g. "8.x, 9.x"
+
+  headOf               OrgUnit[]           @relation("UnitHead")
+  leadAudits           Audit[]             @relation("LeadAuditor")
+  createdAudits        Audit[]             @relation("AuditCreator")
+  auditTeams           AuditUnit[]         @relation("AuditUnitAuditors")
+  auditeeOf            AuditUnit[]         @relation("AuditUnitAuditees")
+  attendances          MeetingAttendance[]
+  evidences            Evidence[]
+  raisedObservations   Observation[]       @relation("ObservationRaiser")
+  approvedObservations Observation[]       @relation("ObservationApprover")
+  ownedNcs             NonConformity[]     @relation("NcOwner")
+  capaApprovals        NonConformity[]     @relation("NcCapaApprover")
+  verifiedNcs          NonConformity[]     @relation("NcVerifier")
+  requestedDeviations  Deviation[]         @relation("DeviationRequester")
+  decidedDeviations    Deviation[]         @relation("DeviationDecider")
+  notifications        Notification[]
+  activities           ActivityLog[]
+  createdAt            DateTime            @default(now())
+}
+
+// ───────────────────────────── AS9100D master data ─────────────────────────────
+
+model Clause {
+  id               String   @id @default(cuid())
+  number           String   @unique // "8.4.1"
+  title            String
+  guidance         String? // what the clause requires (paraphrased / uploaded)
+  auditorTips      String? // what an auditor should look for
+  expectedEvidence String? // comma separated keywords used by evidence gap check
+  level            Int // 1 = clause, 2 = sub-clause, 3 = sub-sub-clause
+  sortOrder        Int
+  parentId         String?
+  parent           Clause?  @relation("ClauseTree", fields: [parentId], references: [id])
+  children         Clause[] @relation("ClauseTree")
+
+  questions      ChecklistQuestion[]
+  orgUnits       OrgUnitClause[]
+  auditScopes    AuditClause[]
+  checklistItems ChecklistItem[]
+  evidences      Evidence[]
+  observations   Observation[]
+  deviations     Deviation[]
+}
+
+model ChecklistQuestion {
+  id               String  @id @default(cuid())
+  clauseId         String
+  clause           Clause  @relation(fields: [clauseId], references: [id], onDelete: Cascade)
+  question         String
+  sortOrder        Int     @default(0)
+  active           Boolean @default(true)
+}
+
+model OrgUnitClause {
+  orgUnitId String
+  clauseId  String
+  orgUnit   OrgUnit @relation(fields: [orgUnitId], references: [id], onDelete: Cascade)
+  clause    Clause  @relation(fields: [clauseId], references: [id], onDelete: Cascade)
+
+  @@id([orgUnitId, clauseId])
+}
+
+model FormatTemplate {
+  id        String     @id @default(cuid())
+  type      FormatType @unique
+  title     String
+  docNo     String
+  revision  String
+  issueDate DateTime
+  header    String? // organisation header line printed on the format
+  footer    String?
+  updatedAt DateTime   @updatedAt
+}
+
+// ───────────────────────────── Audit lifecycle ─────────────────────────────
+
+model Audit {
+  id            String      @id @default(cuid())
+  code          String      @unique // IA/2026/01
+  title         String
+  year          Int
+  objective     String?
+  criteria      String      @default("AS9100D:2016, QMS Manual, applicable procedures")
+  status        AuditStatus @default(DRAFT)
+  startDate     DateTime
+  endDate       DateTime
+  releasedAt    DateTime?
+  leadAuditorId String?
+  leadAuditor   User?       @relation("LeadAuditor", fields: [leadAuditorId], references: [id])
+  createdById   String
+  createdBy     User        @relation("AuditCreator", fields: [createdById], references: [id])
+
+  scope    AuditClause[]
+  units    AuditUnit[]
+  meetings Meeting[]
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+}
+
+model AuditClause {
+  auditId  String
+  clauseId String
+  audit    Audit  @relation(fields: [auditId], references: [id], onDelete: Cascade)
+  clause   Clause @relation(fields: [clauseId], references: [id], onDelete: Cascade)
+
+  @@id([auditId, clauseId])
+}
+
+// One department/section slot inside an audit schedule.
+model AuditUnit {
+  id              String    @id @default(cuid())
+  auditId         String
+  audit           Audit     @relation(fields: [auditId], references: [id], onDelete: Cascade)
+  orgUnitId       String
+  orgUnit         OrgUnit   @relation(fields: [orgUnitId], references: [id])
+  scheduledStart  DateTime
+  scheduledEnd    DateTime
+  rescheduleCount Int       @default(0)
+  rescheduleNote  String?
+  completedAt     DateTime?
+
+  auditors       User[]          @relation("AuditUnitAuditors")
+  auditees       User[]          @relation("AuditUnitAuditees")
+  checklistItems ChecklistItem[]
+  evidences      Evidence[]
+  observations   Observation[]
+
+  @@unique([auditId, orgUnitId])
+}
+
+model Meeting {
+  id          String      @id @default(cuid())
+  auditId     String
+  audit       Audit       @relation(fields: [auditId], references: [id], onDelete: Cascade)
+  type        MeetingType
+  scheduledAt DateTime
+  venue       String
+  agenda      String?
+  minutes     String?
+  notifiedAt  DateTime?
+  heldAt      DateTime?
+
+  attendance MeetingAttendance[]
+
+  @@unique([auditId, type])
+}
+
+model MeetingAttendance {
+  meetingId String
+  userId    String
+  meeting   Meeting @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  user      User    @relation(fields: [userId], references: [id])
+  present   Boolean @default(false)
+
+  @@id([meetingId, userId])
+}
+
+model ChecklistItem {
+  id          String            @id @default(cuid())
+  auditUnitId String
+  auditUnit   AuditUnit         @relation(fields: [auditUnitId], references: [id], onDelete: Cascade)
+  clauseId    String
+  clause      Clause            @relation(fields: [clauseId], references: [id])
+  question    String
+  sortOrder   Int
+  response    ChecklistResponse @default(PENDING)
+  remarks     String?
+}
+
+model Evidence {
+  id           String    @id @default(cuid())
+  auditUnitId  String
+  auditUnit    AuditUnit @relation(fields: [auditUnitId], references: [id], onDelete: Cascade)
+  clauseId     String?
+  clause       Clause?   @relation(fields: [clauseId], references: [id])
+  uploadedById String
+  uploadedBy   User      @relation(fields: [uploadedById], references: [id])
+  fileName     String
+  storedName   String // name on disk / object key
+  mimeType     String
+  size         Int
+  description  String?
+  createdAt    DateTime  @default(now())
+}
+
+model Observation {
+  id               String              @id @default(cuid())
+  code             String              @unique // OBS/IA-2026-01/007
+  auditUnitId      String
+  auditUnit        AuditUnit           @relation(fields: [auditUnitId], references: [id], onDelete: Cascade)
+  clauseId         String
+  clause           Clause              @relation(fields: [clauseId], references: [id])
+  category         ObservationCategory
+  statement        String
+  objectiveEvidence String?
+  status           ObservationStatus   @default(DRAFT)
+  raisedById       String
+  raisedBy         User                @relation("ObservationRaiser", fields: [raisedById], references: [id])
+  approvedById     String?
+  approvedBy       User?               @relation("ObservationApprover", fields: [approvedById], references: [id])
+  approvedAt       DateTime?
+  rejectionReason  String?
+  communicatedAt   DateTime?
+  createdAt        DateTime            @default(now())
+
+  nc NonConformity?
+}
+
+model NonConformity {
+  id            String        @id @default(cuid())
+  code          String        @unique // NC/2026/014
+  observationId String        @unique
+  observation   Observation   @relation(fields: [observationId], references: [id], onDelete: Cascade)
+  status        NcStatus      @default(OPEN)
+  ownerId       String // responsible auditee / unit head
+  owner         User          @relation("NcOwner", fields: [ownerId], references: [id])
+  responseDue   DateTime // date by which RCA + CAPA must be submitted
+
+  // Root cause analysis
+  rcaMethod     RcaMethod?
+  rcaData       Json? // { whys: string[] } or { categories: { [k]: string[] } }
+  rootCause     String?
+  correction    String? // immediate containment
+  correctiveAction String?
+  actionTargetDate DateTime?
+  submittedAt   DateTime?
+
+  // CAPA approval by competent authority
+  capaApprovedById String?
+  capaApprovedBy   User?     @relation("NcCapaApprover", fields: [capaApprovedById], references: [id])
+  capaApprovedAt   DateTime?
+  capaRemarks      String?
+
+  implementationNote String?
+  implementedAt      DateTime?
+
+  // Effectiveness verification by named role
+  verifiedById       String?
+  verifiedBy         User?     @relation("NcVerifier", fields: [verifiedById], references: [id])
+  verificationRemarks String?
+  effective          Boolean?
+  closedAt           DateTime?
+
+  escalationLevel Int      @default(0) // 0 none, 1 unit head, 2 MR, 3 top management
+  lastEscalatedAt DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+model Deviation {
+  id            String          @id @default(cuid())
+  code          String          @unique // DEV/2026/003
+  title         String
+  description   String
+  justification String
+  riskAssessment String?
+  clauseId      String?
+  clause        Clause?         @relation(fields: [clauseId], references: [id])
+  orgUnitId     String
+  orgUnit       OrgUnit         @relation(fields: [orgUnitId], references: [id])
+  validFrom     DateTime
+  validUntil    DateTime
+  status        DeviationStatus @default(PENDING)
+  requestedById String
+  requestedBy   User            @relation("DeviationRequester", fields: [requestedById], references: [id])
+  decidedById   String?
+  decidedBy     User?           @relation("DeviationDecider", fields: [decidedById], references: [id])
+  decidedAt     DateTime?
+  decisionRemarks String?
+  createdAt     DateTime        @default(now())
+}
+
+// ───────────────────────────── Communication & traceability ─────────────────────────────
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  body      String
+  link      String?
+  kind      String    @default("INFO") // INFO | ACTION | ESCALATION
+  readAt    DateTime?
+  emailedAt DateTime? // set when the email copy was dispatched (outbox)
+  createdAt DateTime  @default(now())
+
+  @@index([userId, readAt])
+}
+
+model ActivityLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id])
+  action    String
+  entity    String
+  entityId  String?
+  details   String?
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId])
+}
